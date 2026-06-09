@@ -58,27 +58,48 @@ MAP_WIDTH   = 6.0   # Column width for Wafer Map cells (fits 4-digit bin codes)
 def decode_xml(filepath):
     # type: (str) -> Optional[str]
     """
-    Decode proprietary XML encoding:
-      1. Read file as hex string
-      2. Convert hex to bytes
-      3. XOR every byte with 0xFF
-      4. Reverse the full string
-      5. Extract <?xml ... </LOT_RECORD> substring
-    Returns decoded XML string, or None on failure.
+    Support two XML formats:
+
+    Format A - Proprietary encoded (equipment default):
+      hex string -> bytes -> XOR 0xFF -> reverse -> extract <?xml...LOT_RECORD>
+
+    Format B - Plain decoded XML:
+      Read directly, extract <?xml...LOT_RECORD>
+
+    Tries Format A first; falls back to Format B if:
+      - File content is not a valid hex string (ValueError from bytes.fromhex)
+      - Decoded result contains no valid XML structure markers
+    Returns extracted XML string, or None if both formats fail.
     """
     try:
         with open(filepath, "r", errors="ignore") as f:
-            raw_hex = f.read().strip()
-        raw_bytes = bytes.fromhex(raw_hex)
+            raw_text = f.read().strip()
+    except Exception:
+        return None
+
+    # -- Format A: proprietary encoding (hex -> XOR 0xFF -> reverse) ----------
+    try:
+        raw_bytes = bytes.fromhex(raw_text)
         decoded   = bytes(b ^ 0xFF for b in raw_bytes).decode("ascii", errors="replace")
         text      = decoded[::-1]
         start = text.find("<?xml")
         end   = text.rfind("</LOT_RECORD>")
-        if start == -1 or end == -1:
-            return None
-        return text[start: end + len("</LOT_RECORD>")]
+        if start != -1 and end != -1:
+            return text[start: end + len("</LOT_RECORD>")]
+        # hex decode succeeded but no valid XML structure -> fall through to B
+    except ValueError:
+        # Not a hex string -> plain XML, fall through to Format B
+        pass
     except Exception:
         return None
+
+    # -- Format B: plain decoded XML ------------------------------------------
+    start = raw_text.find("<?xml")
+    end   = raw_text.rfind("</LOT_RECORD>")
+    if start != -1 and end != -1:
+        return raw_text[start: end + len("</LOT_RECORD>")]
+
+    return None
 
 
 def parse_xml(xml_str):
