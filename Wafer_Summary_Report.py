@@ -451,12 +451,14 @@ def process(wafer_id_user, folder_list, progress_cb, status_cb):
       1. Discover all XML files under given folders (recursive)
       2. Decode and parse each XML
       3. Validate single LOT_ID across all files
-      4. Build Wafer Summary and Data Summary workbooks
-      5. Save to configured paths
+      4. XY deduplication: for the same (X_COORD, Y_COORD), keep only
+         the record from the most recently modified XML file
+      5. Build Wafer Summary and Data Summary workbooks
+      6. Save to configured paths
     Returns (success: bool, message: str).
     """
 
-    # Step 1: Collect XML files
+    # Step 1: Collect XML files + their modification times
     xml_files = []
     for folder in folder_list:
         xml_files += glob.glob(
@@ -468,26 +470,30 @@ def process(wafer_id_user, folder_list, progress_cb, status_cb):
 
     status_cb("Found {} XML file(s). Parsing...".format(len(xml_files)))
 
-    parsed        = []
+    parsed        = []   # list of (data_dict, file_mtime)
     lot_ids       = set()
     part_nums     = set()
     all_tnames    = OrderedDict()
-    tname_has_val = {}  # track which test params have at least one numeric value
+    tname_has_val = {}   # track which test params have at least one numeric value
 
-    # Step 2: Decode and parse
+    # Step 2: Decode and parse; record file mtime alongside each result
     for i, fp in enumerate(xml_files):
         progress_cb((i + 1) / len(xml_files) * 0.5)
         data = parse_xml(decode_xml(fp))
         if data is None:
             continue
+        try:
+            file_mtime = os.path.getmtime(fp)
+        except OSError:
+            file_mtime = 0.0
         lot_ids.add(data["lot"]["LOT_ID"])
         part_nums.add(data["lot"]["PART_NUM"])
         for part in data["parts"]:
             for tname, tdata in part["tests"].items():
                 all_tnames.setdefault(tname, None)
                 if tdata.get("VALUE", "").strip():
-                    tname_has_val[tname] = True  # has at least one real value
-        parsed.append(data)
+                    tname_has_val[tname] = True
+        parsed.append((data, file_mtime))
 
     # Exclude test columns that have no numeric values across all records
     all_tnames = OrderedDict(
@@ -508,20 +514,66 @@ def process(wafer_id_user, folder_list, progress_cb, status_cb):
     part_num = next(iter(part_nums)) if part_nums else ""
     tnames   = list(all_tnames)
 
-    # Flatten records
-    flat_records = []  # die-level only (for Wafer Summary)
-    full_records = []  # full lot + die context (for Data Summary)
-    for data in parsed:
+    # Step 4: XY deduplication
+    # For each (X_COORD, Y_COORD), keep only the record from the latest
+    # modified XML file. This handles retest scenarios where the same die
+    # has been measured multiple times across different XML files.
+    #
+    # coord_map: (x, y) -> {"mtime": float, "flat": part_dict, "full": full_rec}
+    coord_map   = {}
+    no_coord    = []   # records with no parseable coordinates (keep all)
+    dedup_count = 0
+
+    for data, file_mtime in parsed:
         for part in data["parts"]:
-            flat_records.append(part)
-            full_records.append({
+            full_rec = {
                 "lot":   data["lot"],
                 "x_dir": data["x_dir"],
                 "y_dir": data["y_dir"],
                 "part":  part,
-            })
+            }
+            try:
+                x = int(part["X_COORD"])
+                y = int(part["Y_COORD"])
+            except (ValueError, TypeError, KeyError):
+                # Cannot determine coordinate → keep unconditionally
+                no_coord.append((part, full_rec))
+                continue
 
-    # Step 4: Build reports
+            coord_key = (x, y)
+            if coord_key not in coord_map:
+                coord_map[coord_key] = {
+                    "mtime": file_mtime,
+                    "flat":  part,
+                    "full":  full_rec,
+                }
+            else:
+                if file_mtime > coord_map[coord_key]["mtime"]:
+                    # Newer file for same die: replace
+                    dedup_count += 1
+                    coord_map[coord_key] = {
+                        "mtime": file_mtime,
+                        "flat":  part,
+                        "full":  full_rec,
+                    }
+                else:
+                    # Older or same-age file: discard
+                    dedup_count += 1
+
+    if dedup_count:
+        status_cb(
+            "XY deduplication: {} duplicate die record(s) discarded "
+            "(kept latest per coordinate).".format(dedup_count)
+        )
+
+    # Assemble final flat / full record lists
+    flat_records = [v["flat"] for v in coord_map.values()]
+    full_records = [v["full"] for v in coord_map.values()]
+    for part, full_rec in no_coord:
+        flat_records.append(part)
+        full_records.append(full_rec)
+
+    # Step 5: Build reports
     status_cb("Building Wafer Summary...")
     progress_cb(0.6)
     wafer_wb = build_wafer_summary(wafer_id_user, lot_id, part_num, flat_records)
@@ -530,7 +582,7 @@ def process(wafer_id_user, folder_list, progress_cb, status_cb):
     progress_cb(0.8)
     data_wb = build_data_summary(wafer_id_user, full_records, tnames)
 
-    # Step 5: Save
+    # Step 6: Save
     status_cb("Saving files...")
     safe_wid = sanitize_filename(wafer_id_user)
     base     = "{}_{}".format(safe_wid, part_num)
