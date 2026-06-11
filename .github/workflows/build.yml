@@ -31,7 +31,7 @@ jobs:
           pyinstaller `
             --onefile `
             --windowed `
-            --name "Wafer_Summary_Report" `
+            --name "ReconWafer_Summary_Report" `
             --collect-all tkinterdnd2 `
             --hidden-import openpyxl `
             --hidden-import openpyxl.styles `
@@ -41,17 +41,21 @@ jobs:
             --noconfirm `
             Wafer_Summary_Report.py
 
-      - name: Upload EXE as artifact
+      - name: Zip EXE
+        run: |
+          Compress-Archive -Path dist\ReconWafer_Summary_Report.exe -DestinationPath dist\ReconWafer_Summary_Report.zip
+
+      - name: Upload ZIP as artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Wafer_Summary_Report
-          path: dist/Wafer_Summary_Report.exe
+          name: ReconWafer_Summary_Report
+          path: dist/ReconWafer_Summary_Report.zip
           retention-days: 30
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
-          name: "Wafer_Summary_Report (latest build)"
-          files: dist/Wafer_Summary_Report.exe
+          name: "ReconWafer_Summary_Report (latest build)"
+          files: dist/ReconWafer_Summary_Report.zip
           make_latest: true
